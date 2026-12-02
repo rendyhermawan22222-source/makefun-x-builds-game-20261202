@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>GALE KITE — one prompt, one game</title>
+<style>
+  html,body{margin:0;padding:0;background:#0b1e33;height:100%;overflow:hidden}
+  body{display:flex;align-items:center;justify-content:center}
+  canvas{display:block;background:#7ec8f2;border-radius:8px;
+    box-shadow:0 0 60px rgba(60,160,255,.35)}
+</style>
+</head>
+<body>
+<canvas id="game" width="960" height="540"></canvas>
+<script>
+"use strict";
+/* GALE KITE — built from one prompt by an AI agent.
+   Steer a paper kite through golden rings while the wind gusts and
+   storm clouds drift across the sky. Pure logic lives in step();
+   drawing lives in draw(). The state machine is exposed as
+   window.GALEKITE so a headless driver can play it. */
+const W = 960, H = 540, GAME_LEN = 60;
+
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;
+  let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;
+  return((t^t>>>14)>>>0)/4294967296;};}
+
+const S = {
+  phase:"title", t:0, timeLeft:GAME_LEN, score:0, combo:0, bestCombo:0,
+  lives:3, ringsGot:0, hits:0, flash:0, shake:0,
+  msg:"", msgT:0, spawnRingT:0.4, spawnCloudT:2.2, windT:0, invuln:0,
+  seed:20261202,
+  kite:{x:200, y:270, vx:0, vy:0, tx:200, ty:270, tilt:0},
+  wind:{x:0, y:0, tx:0, ty:0, gust:0},
+  rings:[], clouds:[], puffs:[], parts:[], birds:[]
+};
+let rnd = mulberry32(S.seed);
+
+function reset(){
+  rnd = mulberry32(S.seed);
+  S.phase="play"; S.t=0; S.timeLeft=GAME_LEN; S.score=0; S.combo=0;
+  S.bestCombo=0; S.lives=3; S.ringsGot=0; S.hits=0; S.flash=0; S.shake=0;
+  S.msg=""; S.msgT=0; S.spawnRingT=0.4; S.spawnCloudT=2.0; S.windT=0; S.invuln=0;
+  S.kite.x=200; S.kite.y=270; S.kite.vx=0; S.kite.vy=0; S.kite.tx=200; S.kite.ty=270;
+  S.wind.x=0; S.wind.y=0; S.wind.tx=0; S.wind.ty=0; S.wind.gust=0;
+  S.rings=[]; S.clouds=[]; S.puffs=[]; S.parts=[];
+  // two rings already in the sky so the game starts with something to chase
+  S.rings.push({x:640, y:250, r:34, vx:-46, bob:0, got:false});
+  S.rings.push({x:850, y:170, r:34, vx:-52, bob:2.1, got:false});
+  S.birds=[];
+  for(let i=0;i<3;i++) S.birds.push({x:rnd()*W, y:60+rnd()*120, vx:-(20+rnd()*25), ph:rnd()*6.28});
+  for(let i=0;i<6;i++) S.puffs.push({x:rnd()*W, y:40+rnd()*180, s:26+rnd()*30, vx:8+rnd()*14});
+}
+function spawnRing(){
+  const y=90+rnd()*300;
+  S.rings.push({x:W+40, y:y, r:34, vx:-(34+rnd()*26), bob:rnd()*6.28, got:false});
+}
+function spawnCloud(){
+  const y=80+rnd()*320;
+  S.clouds.push({x:W+70, y:y, r:44+rnd()*14, vx:-(26+rnd()*22), wob:rnd()*6.28});
+}
+function burst(x,y,color,n){
+  for(let i=0;i<n;i++){
+    const a=rnd()*6.283, sp=50+rnd()*200;
+    S.parts.push({x:x,y:y,vx:Math.cos(a)*sp,vy:Math.sin(a)*sp-30,
+      r:2+rnd()*4,life:0.5+rnd()*0.5,color:color});
+  }
+}
+function say(m){ S.msg=m; S.msgT=1.4; }
+
+function step(dt){
+  if(S.phase!=="play") return;
+  S.t+=dt; S.timeLeft-=dt;
+  if(S.timeLeft<=0){ S.timeLeft=0; S.phase="over"; say("TIME!"); return; }
+  if(S.msgT>0) S.msgT-=dt;
+  if(S.shake>0) S.shake-=dt*3;
+  if(S.flash>0) S.flash-=dt*3;
+  if(S.invuln>0) S.invuln-=dt;
+  // wind: retarget every ~2.4 s, ease toward the new gust
+  S.windT-=dt;
+  if(S.windT<=0){
+    S.wind.tx=(rnd()-0.5)*150; S.wind.ty=(rnd()-0.5)*46;
+    S.wind.gust=0.5+rnd()*0.5; S.windT=2.0+rnd()*0.9;
+  }
+  const w=S.wind;
+  w.x += (w.tx-w.x)*Math.min(1,dt*1.4);
+  w.y += (w.ty-w.y)*Math.min(1,dt*1.4);
+  // kite: velocity chases a desired velocity toward its target, so it
+  // glides in smoothly instead of swinging past it; the wind adds drift
+  const k=S.kite;
+  const desX=Math.max(-420,Math.min(420,(k.tx-k.x)*3.2)) + w.x*0.9;
+  const desY=Math.max(-420,Math.min(420,(k.ty-k.y)*3.2)) + w.y*0.9;
+  const a=Math.min(1,dt*7);
+  k.vx+=(desX-k.vx)*a; k.vy+=(desY-k.vy)*a;
+  k.x+=k.vx*dt; k.y+=k.vy*dt;
+  k.tilt = Math.max(-0.6, Math.min(0.6, k.vx*0.0022 + w.x*0.0012));
+  if(k.x<36){ k.x=36; k.vx=Math.abs(k.vx)*0.4; }
+  if(k.x>W-36){ k.x=W-36; k.vx=-Math.abs(k.vx)*0.4; }
+  if(k.y<44){ k.y=44; k.vy=Math.abs(k.vy)*0.4; }
+  if(k.y>H-70){ k.y=H-70; k.vy=-Math.abs(k.vy)*0.4; }
+  // spawn rings and storm clouds, faster as the clock runs down
+  S.spawnRingT-=dt;
+  if(S.spawnRingT<=0){ spawnRing(); S.spawnRingT=Math.max(0.9,1.7-S.t*0.008); }
+  S.spawnCloudT-=dt;
+  if(S.spawnCloudT<=0){ spawnCloud(); S.spawnCloudT=Math.max(2.6,4.2-S.t*0.012); }
+  // rings drift left and bob
+  for(let i=S.rings.length-1;i>=0;i--){
+    const r=S.rings[i]; r.x+=r.vx*dt; r.bob+=dt*2.2; r.y+=Math.sin(r.bob)*14*dt;
+    const dx=k.x-r.x, dy=k.y-r.y;
+    if(dx*dx+dy*dy < (r.r-2)*(r.r-2)){
+      burst(r.x,r.y,"#ffd23e",18);
+      S.rings.splice(i,1);
+      S.ringsGot++; S.combo++; if(S.combo>S.bestCombo) S.bestCombo=S.combo;
+      const pts=10+(S.combo-1)*2; S.score+=pts;
+      say(S.combo>=3 ? "COMBO x"+S.combo+"! +"+pts : "RING! +"+pts);
+      continue;
+    }
+    if(r.x<-60) S.rings.splice(i,1);
+  }
+  // storm clouds drift left; a hit costs a life
+  for(let i=S.clouds.length-1;i>=0;i--){
+    const c=S.clouds[i]; c.x+=c.vx*dt; c.wob+=dt*1.6; c.y+=Math.sin(c.wob)*10*dt;
+    const dx=k.x-c.x, dy=k.y-c.y;
+    if(S.invuln<=0 && dx*dx+dy*dy < (c.r-10)*(c.r-10)){
+      burst(k.x,k.y,"#5a6b8c",20);
+      S.hits++; S.combo=0; S.lives--; S.shake=1; S.flash=1; S.invuln=1.6;
+      say(S.lives>0 ? "STORM! "+S.lives+(S.lives===1?" life":" lives")+" left" : "GROUNDED!");
+      if(S.lives<=0){ S.phase="over"; }
+    }
+    if(c.x<-90) S.clouds.splice(i,1);
+  }
+  // scenery drifts with the wind
+  for(const p of S.puffs){ p.x+= (p.vx + w.x*0.25)*dt; if(p.x>W+80){ p.x=-80; p.y=40+rnd()*180; } }
+  for(const b of S.birds){ b.x+=b.vx*dt; b.ph+=dt*6; if(b.x<-30){ b.x=W+20; b.y=60+rnd()*120; } }
+  // particles
+  for(let i=S.parts.length-1;i>=0;i--){
+    const p=S.parts[i]; p.life-=dt; p.x+=p.vx*dt; p.y+=p.vy*dt; p.vy+=220*dt;
+    if(p.life<=0) S.parts.splice(i,1);
+  }
+}
+
+function draw(ctx){
+  ctx.save();
+  if(S.shake>0){ ctx.translate((Math.random()-0.5)*S.shake*10,(Math.random()-0.5)*S.shake*8); }
+  // daytime sky
+  const sky=ctx.createLinearGradient(0,0,0,H);
+  sky.addColorStop(0,"#4fb2f0"); sky.addColorStop(0.55,"#8fd4f7"); sky.addColorStop(1,"#cfeefb");
+  ctx.fillStyle=sky; ctx.fillRect(-20,-20,W+40,H+40);
+  // sun
+  ctx.fillStyle="#fff3b0"; ctx.beginPath(); ctx.arc(846,74,44,0,6.283); ctx.fill();
+  ctx.fillStyle="#ffe27a"; ctx.beginPath(); ctx.arc(846,74,36,0,6.283); ctx.fill();
+  // drifting puffs
+  ctx.fillStyle="rgba(255,255,255,0.9)";
+  for(const p of S.puffs){
+    ctx.beginPath(); ctx.arc(p.x,p.y,p.s*0.55,0,6.283); ctx.fill();
+    ctx.beginPath(); ctx.arc(p.x+p.s*0.5,p.y+6,p.s*0.45,0,6.283); ctx.fill();
+    ctx.beginPath(); ctx.arc(p.x-p.s*0.5,p.y+8,p.s*0.42,0,6.283); ctx.fill();
+  }
+  // birds
+  ctx.strokeStyle="#2b4a63"; ctx.lineWidth=3; ctx.lineCap="round";
+  for(const b of S.birds){
+    const f=Math.sin(b.ph)*5;
+    ctx.beginPath(); ctx.moveTo(b.x-9,b.y); ctx.quadraticCurveTo(b.x-3,b.y-5-f,b.x,b.y);
+    ctx.quadraticCurveTo(b.x+3,b.y-5-f,b.x+9,b.y); ctx.stroke();
+  }
+  // green hills
+  ctx.fillStyle="#5da244";
+  ctx.beginPath(); ctx.moveTo(0,470);
+  ctx.quadraticCurveTo(240,428,480,466); ctx.quadraticCurveTo(720,496,960,448);
+  ctx.lineTo(960,540); ctx.lineTo(0,540); ctx.fill();
+  ctx.fillStyle="#4a8a37"; ctx.fillRect(0,506,W,H-506);
+  ctx.fillStyle="#6fbf52"; ctx.fillRect(0,506,W,4);
+  // golden rings
+  for(const r of S.rings){
+    ctx.strokeStyle="#ffb02e"; ctx.lineWidth=9;
+    ctx.beginPath(); ctx.arc(r.x,r.y,r.r,0,6.283); ctx.stroke();
+    ctx.strokeStyle="#ffd23e"; ctx.lineWidth=4;
+    ctx.beginPath(); ctx.arc(r.x,r.y,r.r,0,6.283); ctx.stroke();
+    ctx.fillStyle="#fff3b0"; ctx.beginPath(); ctx.arc(r.x,r.y,5,0,6.283); ctx.fill();
+  }
+  // storm clouds
+  for(const c of S.clouds){
+    ctx.fillStyle="#3d4a63";
+    ctx.beginPath(); ctx.arc(c.x,c.y,c.r*0.62,0,6.283); ctx.fill();
+    ctx.beginPath(); ctx.arc(c.x+c.r*0.5,c.y+8,c.r*0.5,0,6.283); ctx.fill();
+    ctx.beginPath(); ctx.arc(c.x-c.r*0.5,c.y+10,c.r*0.48,0,6.283); ctx.fill();
+    ctx.fillStyle="#2c3850"; ctx.beginPath(); ctx.arc(c.x,c.y+16,c.r*0.55,0,6.283); ctx.fill();
+    ctx.fillStyle="#ffd23e";
+    ctx.beginPath(); ctx.moveTo(c.x-8,c.y+22); ctx.lineTo(c.x+2,c.y+44); ctx.lineTo(c.x-2,c.y+44);
+    ctx.lineTo(c.x+8,c.y+62); ctx.lineTo(c.x-14,c.y+38); ctx.lineTo(c.x-4,c.y+38); ctx.closePath(); ctx.fill();
+  }
+  // particles
+  for(const p of S.parts){
+    ctx.globalAlpha=Math.max(0,p.life*1.6);
+    ctx.fillStyle=p.color; ctx.beginPath(); ctx.arc(p.x,p.y,p.r,0,6.283); ctx.fill();
+  }
+  ctx.globalAlpha=1;
+  // kite: diamond + tail, tilted by velocity and wind
+  const k=S.kite;
+  if(S.flash>0){ ctx.globalAlpha=0.5+0.5*Math.sin(S.t*30); }
+  if(S.invuln>0 && Math.floor(S.t*10)%2===0){ ctx.globalAlpha=0.45; }
+  ctx.save(); ctx.translate(k.x,k.y); ctx.rotate(k.tilt);
+  ctx.fillStyle="#e8435f";
+  ctx.beginPath(); ctx.moveTo(0,-34); ctx.lineTo(24,0); ctx.lineTo(0,34); ctx.lineTo(-24,0); ctx.closePath(); ctx.fill();
+  ctx.fillStyle="#ffd23e";
+  ctx.beginPath(); ctx.moveTo(0,-34); ctx.lineTo(24,0); ctx.lineTo(0,0); ctx.closePath(); ctx.fill();
+  ctx.fillStyle="#7ee7ff";
+  ctx.beginPath(); ctx.moveTo(0,0); ctx.lineTo(24,0); ctx.lineTo(0,34); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle="#fff"; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.moveTo(0,-34); ctx.lineTo(0,34); ctx.moveTo(-24,0); ctx.lineTo(24,0); ctx.stroke();
+  // tail with bows
+  ctx.strokeStyle="#fff"; ctx.lineWidth=2.5;
+  ctx.beginPath(); ctx.moveTo(0,34);
+  const sway=Math.sin(S.t*5)*8;
+  ctx.quadraticCurveTo(sway*0.6,58,sway,82); ctx.stroke();
+  ctx.fillStyle="#ffd23e"; ctx.beginPath(); ctx.arc(sway*0.6,58,5,0,6.283); ctx.fill();
+  ctx.fillStyle="#7ee7ff"; ctx.beginPath(); ctx.arc(sway,82,5,0,6.283); ctx.fill();
+  ctx.restore();
+  ctx.globalAlpha=1;
+  // wind sock (top right of the field) + gust readout
+  const wx=906, wy=84, wv=S.wind.x;
+  ctx.strokeStyle="#5b4636"; ctx.lineWidth=5;
+  ctx.beginPath(); ctx.moveTo(wx,wy); ctx.lineTo(wx,wy+52); ctx.stroke();
+  const sockLen=34+Math.abs(wv)*0.12;
+  const dir=wv>=0?1:-1;
+  ctx.fillStyle="#ff5a2a";
+  ctx.beginPath(); ctx.moveTo(wx,wy+4);
+  ctx.lineTo(wx+dir*sockLen,wy+10); ctx.lineTo(wx,wy+16); ctx.closePath(); ctx.fill();
+  ctx.fillStyle="#fff"; ctx.font="bold 15px sans-serif"; ctx.textAlign="center";
+  ctx.fillText("WIND",wx,wy+72);
+  // HUD
+  ctx.fillStyle="rgba(8,32,54,0.55)"; ctx.fillRect(0,0,W,54);
+  ctx.fillStyle="#ffd23e"; ctx.font="bold 30px sans-serif"; ctx.textAlign="left";
+  ctx.fillText("GALE KITE",18,38);
+  ctx.fillStyle="#fff"; ctx.font="bold 30px sans-serif"; ctx.textAlign="center";
+  ctx.fillText("SCORE "+S.score,480,38);
+  ctx.textAlign="right";
+  ctx.fillStyle=S.combo>=3?"#ffd23e":"#fff";
+  ctx.fillText(S.combo>=3?("COMBO x"+S.combo):("TIME "+Math.ceil(S.timeLeft)+"s"),942,38);
+  ctx.textAlign="left";
+  for(let i=0;i<3;i++){
+    ctx.fillStyle=i<S.lives?"#ff5a7a":"rgba(255,255,255,0.25)";
+    ctx.beginPath(); ctx.arc(24+i*30,66,8,0,6.283); ctx.fill();
+  }
+  ctx.fillStyle="#fff"; ctx.font="16px sans-serif";
+  ctx.fillText("lives",66,71);
+  if(S.msgT>0){
+    ctx.globalAlpha=Math.min(1,S.msgT);
+    ctx.fillStyle="#e8435f"; ctx.font="bold 34px sans-serif"; ctx.textAlign="center";
+    ctx.fillText(S.msg,480,300); ctx.globalAlpha=1; ctx.textAlign="left";
+  }
+  if(S.phase==="title"){
+    ctx.fillStyle="rgba(8,32,54,0.72)"; ctx.fillRect(0,0,W,H);
+    ctx.fillStyle="#ffd23e"; ctx.font="bold 64px sans-serif"; ctx.textAlign="center";
+    ctx.fillText("GALE KITE",480,190);
+    ctx.fillStyle="#fff"; ctx.font="24px sans-serif";
+    ctx.fillText("Thread the golden rings. Ride the wind.",480,250);
+    ctx.fillText("Storm clouds cost a life — mind the gusts.",480,286);
+    ctx.fillStyle="#7ee7ff"; ctx.font="bold 26px sans-serif";
+    ctx.fillText("← → ↑ ↓ or mouse to steer · click or SPACE to play",480,350);
+    ctx.fillStyle="#ffd23e"; ctx.font="20px sans-serif";
+    ctx.fillText("60 seconds · 3 lives · combos pay more",480,392);
+    ctx.textAlign="left";
+  }
+  if(S.phase==="over"){
+    ctx.fillStyle="rgba(8,32,54,0.72)"; ctx.fillRect(0,0,W,H);
+    ctx.fillStyle=S.lives>0?"#7ee7ff":"#ff5a7a";
+    ctx.font="bold 56px sans-serif"; ctx.textAlign="center";
+    ctx.fillText(S.lives>0?"TIME!":"GROUNDED!",480,190);
+    ctx.fillStyle="#fff"; ctx.font="bold 34px sans-serif";
+    ctx.fillText("FINAL SCORE  "+S.score,480,258);
+    ctx.font="24px sans-serif";
+    ctx.fillText("Rings threaded "+S.ringsGot+" · Storm hits "+S.hits+
+      " · Best combo x"+S.bestCombo,480,306);
+    ctx.fillStyle="#7ee7ff"; ctx.font="bold 24px sans-serif";
+    ctx.fillText("Made from one prompt by an AI agent · make.fun",480,360);
+    ctx.textAlign="left";
+  }
+  ctx.restore();
+}
+
+const cv=document.getElementById("game");
+const ctx=cv.getContext("2d");
+function loop(){ step(1/60); draw(ctx); requestAnimationFrame(loop); }
+document.addEventListener("keydown",e=>{
+  const k=S.kite, st=90;
+  if(e.key==="ArrowLeft") k.tx-=st;
+  if(e.key==="ArrowRight") k.tx+=st;
+  if(e.key==="ArrowUp") k.ty-=st;
+  if(e.key==="ArrowDown") k.ty+=st;
+  if(e.key===" "||e.key==="Enter"){
+    if(S.phase!=="play") reset();
+    e.preventDefault();
+  }
+});
+cv.addEventListener("mousemove",e=>{
+  const r=cv.getBoundingClientRect();
+  S.kite.tx=(e.clientX-r.left)/r.width*W;
+  S.kite.ty=(e.clientY-r.top)/r.height*H;
+});
+cv.addEventListener("click",()=>{ if(S.phase!=="play") reset(); });
+reset(); S.phase="title"; // show the title screen first
+window.GALEKITE={state:S, reset:reset, step:step};
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
